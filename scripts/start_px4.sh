@@ -24,4 +24,4 @@ unset PX4_GZ_MODEL
 
 cd "$PX4_DIR/build/px4_sitl_default"
 
-exec ./bin/px4 -d
+exec ./bin/px4 
