@@ -1,4 +1,3 @@
-
 #!/usr/bin/env bash
 set -euo pipefail
 
@@ -12,13 +11,24 @@ export GZ_PARTITION="${GZ_PARTITION:-gps_denied_sim_debug}"
 MODEL_FILE="$PROJECT_DIR/models/rc_cessna_camera/model.sdf"
 WORLD_FILE="$PROJECT_DIR/worlds/baylands.sdf"
 
-# Baylands is translated in the world file; spawn on top of that terrain.
+# PX4 spawns at the world origin in Baylands (the park is offset around it).
 # Override these values if using a different world or runway location.
-SPAWN_X="${PLANE_SPAWN_X:-205}"
-SPAWN_Y="${PLANE_SPAWN_Y:-155}"
+SPAWN_X="${PLANE_SPAWN_X:-0}"
+SPAWN_Y="${PLANE_SPAWN_Y:-0}"
 SPAWN_Z="${PLANE_SPAWN_Z:-1}"
 
 export GZ_SIM_RESOURCE_PATH="$PROJECT_DIR/models:$PROJECT_DIR/worlds:$PX4_DIR/Tools/simulation/gz/models:${GZ_SIM_RESOURCE_PATH:-}"
+
+# Load PX4's Gazebo environment. It points Gazebo at PX4's server.config,
+# which loads the IMU, NavSat, magnetometer, air pressure and airspeed systems.
+GZ_ENV="$PX4_DIR/build/px4_sitl_default/gz_env.sh"
+[[ -f "$GZ_ENV" ]] || GZ_ENV="$PX4_DIR/build/px4_sitl_default/rootfs/gz_env.sh"
+if [[ ! -f "$GZ_ENV" ]]; then
+    echo "gz_env.sh not found; build PX4 first (make px4_sitl)"
+    exit 1
+fi
+export GZ_SIM_SYSTEM_PLUGIN_PATH="${GZ_SIM_SYSTEM_PLUGIN_PATH:-}"
+source "$GZ_ENV"
 
 if [[ ! -f "$MODEL_FILE" || ! -f "$WORLD_FILE" ]]; then
     echo "Model or world SDF not found"
