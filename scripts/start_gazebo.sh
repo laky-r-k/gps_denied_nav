@@ -1,115 +1,111 @@
 #!/usr/bin/env bash
 set -euo pipefail
-
-PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-PX4_DIR="${PX4_DIR:-$HOME/Desktop/PX4-Autopilot}"
-
-# Keep this simulator isolated from any other Gazebo instance on the machine.
-# start_px4.sh uses the same partition so the bridge connects to this world.
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+px4="${PX4_DIR:-$HOME/Desktop/PX4-Autopilot}"
+model="$root/models/rc_cessna_camera/model.sdf"
+world="$root/worlds/baylands.sdf"
+name=rc_cessna_camera_0
 export GZ_PARTITION="${GZ_PARTITION:-gps_denied_sim_debug}"
-
-MODEL_FILE="$PROJECT_DIR/models/rc_cessna_camera/model.sdf"
-WORLD_FILE="$PROJECT_DIR/worlds/baylands.sdf"
-
-# PX4 spawns at the world origin in Baylands (the park is offset around it).
-# Override these values if using a different world or runway location.
-SPAWN_X="${PLANE_SPAWN_X:-0}"
-SPAWN_Y="${PLANE_SPAWN_Y:-0}"
-SPAWN_Z="${PLANE_SPAWN_Z:-1}"
-
-export GZ_SIM_RESOURCE_PATH="$PROJECT_DIR/models:$PROJECT_DIR/worlds:$PX4_DIR/Tools/simulation/gz/models:${GZ_SIM_RESOURCE_PATH:-}"
-
-# Load PX4's Gazebo environment. It points Gazebo at PX4's server.config,
-# which loads the IMU, NavSat, magnetometer, air pressure and airspeed systems.
-GZ_ENV="$PX4_DIR/build/px4_sitl_default/gz_env.sh"
-[[ -f "$GZ_ENV" ]] || GZ_ENV="$PX4_DIR/build/px4_sitl_default/rootfs/gz_env.sh"
-if [[ ! -f "$GZ_ENV" ]]; then
-    echo "gz_env.sh not found; build PX4 first (make px4_sitl)"
-    exit 1
-fi
+fail() { echo "ERROR: $*" >&2; exit 1; }
+envfile="$px4/build/px4_sitl_default/gz_env.sh"
+[[ -f "$envfile" ]] || envfile="$px4/build/px4_sitl_default/rootfs/gz_env.sh"
+for f in "$envfile" "$model" "$world"; do
+    [[ -r "$f" ]] || fail "Cannot read $f"
+done
 export GZ_SIM_SYSTEM_PLUGIN_PATH="${GZ_SIM_SYSTEM_PLUGIN_PATH:-}"
-source "$GZ_ENV"
-
-if [[ ! -f "$MODEL_FILE" || ! -f "$WORLD_FILE" ]]; then
-    echo "Model or world SDF not found"
-    exit 1
+export GZ_SIM_RESOURCE_PATH="${GZ_SIM_RESOURCE_PATH:-}"
+source "$envfile"
+export GZ_SIM_RESOURCE_PATH="$root/models:$root/worlds:$px4/Tools/simulation/gz/models:$GZ_SIM_RESOURCE_PATH"
+echo "Gazebo partition: $GZ_PARTITION"
+exec 9>"${XDG_RUNTIME_DIR:-/tmp}/baylands-$UID-${GZ_PARTITION//\//_}.lock"
+flock -n 9 || fail "Launcher already running in this partition"
+services="$(timeout 8 gz service -l)" || fail "Cannot query Gazebo services"
+if grep -Fxq '/world/baylands/create' <<<"$services"; then
+    fail "Baylands already running. Stop the previous server first."
 fi
 
-# Launch Gazebo, including its graphical interface.
-gz sim -r -v 2 "$WORLD_FILE" &
-GZ_PID=$!
-
+server=''
+gui=''
 cleanup() {
-    kill "$GZ_PID" 2>/dev/null || true
+    trap - EXIT
+    trap '' INT TERM
+    local pid
+    for pid in "$gui" "$server"; do
+        [[ -n "$pid" ]] || continue
+        kill -TERM "$pid" 2>/dev/null || true
+    done
+    for pid in "$gui" "$server"; do
+        [[ -n "$pid" ]] || continue
+        wait "$pid" 2>/dev/null || true
+    done
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
-# Wait until the world creation service becomes available.
-echo "Waiting for Baylands..."
-until gz service -l | grep -qx '/world/baylands/create'; do
-    if ! kill -0 "$GZ_PID" 2>/dev/null; then
-        echo "Gazebo exited unexpectedly"
-        exit 1
+echo "Starting Baylands server..."
+gz sim -s -r -v 2 "$world" 9>&- &
+server=$!
+deadline=$((SECONDS+120))
+while true; do
+    kill -0 "$server" 2>/dev/null || fail "Server exited during startup"
+    services="$(timeout 5 gz service -l || true)"
+    if grep -Fxq '/world/baylands/create' <<<"$services" &&
+       grep -Fxq '/world/baylands/state' <<<"$services"; then
+        break
     fi
-    sleep 1
+    (( SECONDS < deadline )) || fail "Missing create or state service. Check UserCommands and SceneBroadcaster."
+    sleep 0.5
 done
 
-# Spawn the aircraft from OUR repository.
-echo "Spawning rc_cessna_camera_0..."
+x="${PLANE_SPAWN_X:-0}"
+y="${PLANE_SPAWN_Y:-0}"
+z="${PLANE_SPAWN_Z:-1}"
+echo "Spawning $name at ($x, $y, $z)"
+reply="$(gz service -s /world/baylands/create \
+    --reqtype gz.msgs.EntityFactory --reptype gz.msgs.Boolean --timeout 30000 \
+    --req "sdf_filename: \"$model\", name: \"$name\", allow_renaming: false, pose: {position: {x: $x, y: $y, z: $z}}")" || fail "Create request failed: $reply"
+grep -Eq 'data:[[:space:]]*true' <<<"$reply" || fail "No positive create reply: $reply"
 
-gz service \
-    -s /world/baylands/create \
-    --reqtype gz.msgs.EntityFactory \
-    --reptype gz.msgs.Boolean \
-    --timeout 30000 \
-    --req "sdf_filename: \"$MODEL_FILE\", name: \"rc_cessna_camera_0\", allow_renaming: false, pose: {position: {x: $SPAWN_X, y: $SPAWN_Y, z: $SPAWN_Z}}"
+# The request may be queued. Require a readable model pose before starting the GUI.
+deadline=$((SECONDS+45))
+while true; do
+    kill -0 "$server" 2>/dev/null || fail "Server exited while spawning"
+    if pose="$(timeout 6 gz model -m "$name" --pose 2>&1)" &&
+       grep -Fq "Name: $name" <<<"$pose" && grep -Fq 'Pose [' <<<"$pose"; then
+        break
+    fi
+    (( SECONDS < deadline )) || fail "No model pose. Last query: $pose"
+    sleep 0.5
+done
+echo "Verified $name on server. Starting GUI."
+gz sim -g -v 2 9>&- &
+gui=$!
 
-echo "Gazebo model spawn request completed."
-
-# The create service can return success before the GUI's Entity Tree refreshes.
-# Verify that the server's scene graph contains the requested model.
-SCENE_GRAPH=""
-for _ in {1..10}; do
-    SCENE_GRAPH="$(gz service \
-        -s /world/baylands/scene/graph \
-        --reqtype gz.msgs.Empty \
-        --reptype gz.msgs.StringMsg \
-        --timeout 5000 \
-        --req '' 2>/dev/null || true)"
-    if grep -q 'rc_cessna_camera_0' <<<"$SCENE_GRAPH"; then
-        echo "Verified: rc_cessna_camera_0 is present in the Baylands scene graph."
+# Camera focus is optional and independent of entity creation.
+deadline=$((SECONDS+25))
+focused=false
+while (( SECONDS < deadline )); do
+    kill -0 "$gui" 2>/dev/null && kill -0 "$server" 2>/dev/null || break
+    services="$(timeout 4 gz service -l || true)"
+    if grep -Fxq '/gui/move_to/model' <<<"$services"; then
+        service=/gui/move_to/model
+        type=gz.msgs.GUICamera
+        request="name: \"$name\", pose: {position: {z: 5}, orientation: {z: -1, w: 0}}, projection_type: \"orbit\""
+    elif grep -Fxq '/gui/move_to' <<<"$services"; then
+        service=/gui/move_to
+        type=gz.msgs.StringMsg
+        request="data: \"$name\""
+    else
+        sleep 0.5
+        continue
+    fi
+    if result="$(gz service -s "$service" --reqtype "$type" --reptype gz.msgs.Boolean --timeout 2000 --req "$request")" &&
+       grep -Eq 'data:[[:space:]]*true' <<<"$result"; then
+        focused=true
         break
     fi
     sleep 1
 done
-
-if ! grep -q 'rc_cessna_camera_0' <<<"$SCENE_GRAPH"; then
-    echo "ERROR: Gazebo accepted the spawn request but the plane is missing from the Baylands scene graph."
-    echo "$SCENE_GRAPH"
-    exit 1
-fi
-
-# The Baylands park (and therefore the aircraft) is offset from the world's
-# origin. Allow the GUI to receive the scene update before asking it to focus.
-sleep 3
-# Move the GUI camera to the aircraft so it is visible immediately.
-GUI_SERVICES="$(gz service -l)"
-if grep -qx '/gui/move_to/model' <<<"$GUI_SERVICES"; then
-    gz service \
-        -s /gui/move_to/model \
-        --reqtype gz.msgs.GUICamera \
-        --reptype gz.msgs.Boolean \
-        --timeout 5000 \
-        --req 'name: "rc_cessna_camera_0", pose: {position: {z: 5}, orientation: {x: 0, y: 0, z: -1, w: 0}}, projection_type: "orbit"' \
-        || echo "Camera auto-focus failed; right-click rc_cessna_camera_0 in the Entity Tree and choose Move to."
-elif grep -qx '/gui/move_to' <<<"$GUI_SERVICES"; then
-    gz service \
-        -s /gui/move_to \
-        --timeout 5000 \
-        --req 'data: "rc_cessna_camera_0::base_link::base_link_visual"' \
-        || echo "Camera auto-focus failed; right-click rc_cessna_camera_0 in the Entity Tree and choose Move to."
-else
-    echo "Camera focus service unavailable; right-click rc_cessna_camera_0 in the Entity Tree and choose Move to."
-fi
-
-wait "$GZ_PID"
+$focused || echo "Auto-focus unavailable. Use Move to in the Entity Tree." >&2
+wait -n "$server" "$gui"
