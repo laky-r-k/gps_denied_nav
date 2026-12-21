@@ -1,0 +1,12 @@
+# Generated ROS 2 workspace outputs
+/ros2_ws/build/
+/ros2_ws/install/
+/ros2_ws/log/
+**/build/
+**/install/
+**/log/
+
+# Local editor and Python cache files
+__pycache__/
+*.py[cod]
+.vscode/
