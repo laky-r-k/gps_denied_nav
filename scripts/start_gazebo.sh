@@ -58,15 +58,21 @@ while true; do
     sleep 0.5
 done
 
-x="${PLANE_SPAWN_X:-0}"
-y="${PLANE_SPAWN_Y:-0}"
-z="${PLANE_SPAWN_Z:-1}"
-echo "Spawning $name at ($x, $y, $z)"
+plan="$root/missions/baylands_01/bayland.plan"
+helper="$root/scripts/plan_pose.py"
+
+pose_values="$(python3 "$helper" spawn "$plan" "$world" /dev/null)" \
+    || fail "Cannot calculate mission spawn pose"
+
+read -r x y z heading qz qw <<<"$pose_values"
+
+echo "Spawning $name at ($x, $y, $z) heading $heading deg"
+
 reply="$(gz service -s /world/baylands/create \
     --reqtype gz.msgs.EntityFactory --reptype gz.msgs.Boolean --timeout 30000 \
-    --req "sdf_filename: \"$model\", name: \"$name\", allow_renaming: false, pose: {position: {x: $x, y: $y, z: $z}}")" || fail "Create request failed: $reply"
-grep -Eq 'data:[[:space:]]*true' <<<"$reply" || fail "No positive create reply: $reply"
+    --req "sdf_filename: \"$model\", name: \"$name\", allow_renaming: false, pose: {position: {x: $x, y: $y, z: $z}, orientation: {x: 0, y: 0, z: $qz, w: $qw}}")" || fail "Create request failed: $reply"
 
+grep -Eq 'data:[[:space:]]*true' <<<"$reply" || fail "No positive create reply: $reply"
 # The request may be queued. Require a readable model pose before starting the GUI.
 deadline=$((SECONDS+45))
 while true; do
