@@ -70,5 +70,6 @@ install(TARGETS visual_odometry
     )
 
 
+include(navigation.cmake)
 ament_package()
 
